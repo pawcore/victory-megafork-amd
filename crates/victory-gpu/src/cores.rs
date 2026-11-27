@@ -173,6 +173,27 @@ fn lane_core() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_some_and(|v| v == "1"))
 }
 
+/// Whether `VICTORY_LANE_CORE` is on now or can be toggled during this run.
+fn lane_core_possible() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_LANE_CORE").is_some() {
+        return true;
+    }
+    lane_core()
+}
+
+/// The processor sets for threads other than `victory-submit` in [`settle`].
+/// On hybrid or dual-CCD CPUs this keeps helpers on the remaining fast cores;
+/// on uniform CPUs (e.g. single-CCD 5800X3D) with `VICTORY_LANE_CORE=1` it
+/// steers them onto all cores other than `victory-submit`'s dedicated core.
+fn helper_sets(fast: &[u32], one: Option<&(Vec<u32>, Vec<u32>)>) -> Vec<u32> {
+    match one {
+        Some((_, others)) if fast.is_empty() => others.clone(),
+        Some((own, _)) => fast.iter().copied().filter(|id| !own.contains(id)).collect(),
+        None => fast.to_vec(),
+    }
+}
+
 /// Threads that asked: a handle of each, and whether it is the submitting one.
 static ASKED: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
 
@@ -193,17 +214,15 @@ pub(crate) fn settle() {
         let at = if others.is_empty() { null } else { others.as_ptr() };
         SetProcessDefaultCpuSets(GetCurrentProcess(), at, others.len() as u32);
     }
-    let helpers: Vec<u32> = match &one {
-        Some((own, _)) => fast.iter().copied().filter(|id| !own.contains(id)).collect(),
-        None => fast.clone(),
-    };
+    let helpers = helper_sets(&fast, one.as_ref());
     for &(thread, lane) in ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        let sets = match &one {
+        let sets: &[u32] = match &one {
             Some((own, _)) if lane => own,
             _ => &helpers,
         };
+        let at = if sets.is_empty() { null } else { sets.as_ptr() };
         // SAFETY: a handle kept open, and the system's own set ids.
-        unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
+        unsafe { SetThreadSelectedCpuSets(thread as _, at, sets.len() as u32) };
     }
     tracing::info!(on = one.is_some(), core = ?one.as_ref().map(|o| &o.0), "the submitting thread has a core of its own (VICTORY_LANE_CORE)");
     tracing::info!(
@@ -253,15 +272,16 @@ fn ask(what: &str, from: u32) {
     if stage() < from {
         return;
     }
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    let (fast, of) = FAST.get_or_init(|| {
+    static FAST: std::sync::OnceLock<(Vec<u32>, usize, bool)> = std::sync::OnceLock::new();
+    let (fast, of, has_lane) = FAST.get_or_init(|| {
         let sets = cpu_sets();
         // (whether there can be fast sets at all: `VICTORY_CACHE_CORES` may
-        // change while the title runs, and `settle` follows it)
-        (fast_sets(&sets, false), sets.len())
+        // change while the title runs, and `settle` follows it; similarly
+        // `VICTORY_LANE_CORE` works on uniform CPUs with at least six cores)
+        (fast_sets(&sets, false), sets.len(), one_core(&sets).is_some())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    // All alike (or nothing known), and no dedicated lane core asked for: nothing to ask for.
+    if fast.is_empty() && !(*has_lane && lane_core_possible()) {
         return;
     }
     // SAFETY: our own thread; the handle stays open.
@@ -330,5 +350,26 @@ mod tests {
             (0..16).map(|n| (n, 1, n as u8 / 2 * 2)).chain((16..24).map(|n| (n, 0, n as u8))).collect();
         assert_eq!(fast_sets(&sets, true), (0..16).collect::<Vec<_>>());
         assert_eq!(fast_sets(&sets, false), (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn uniform_cpu_lane_core_steers_helpers_off_submit_core() {
+        // Uniform single-CCD 8C/16T (e.g. Ryzen 7 5800X3D): `fast` is empty,
+        // `one_core` picks the last physical core (2 SMT threads) for
+        // `victory-submit`, and `helper_sets` steers all other threads onto
+        // the remaining 7 cores (14 threads).
+        let sets = alike(16);
+        let one = one_core(&sets).unwrap();
+        assert_eq!(one.0, vec![270, 271]);
+        assert_eq!(one.1, (256..270).collect::<Vec<_>>());
+        assert_eq!(helper_sets(&[], Some(&one)), (256..270).collect::<Vec<_>>());
+        assert!(helper_sets(&[], None).is_empty());
+
+        // Hybrid CPU: helpers stay on the remaining fast cores only.
+        let hybrid: Vec<(u32, u8, u8)> =
+            (0..16).map(|n| (n, 1, n as u8 / 2 * 2)).chain((16..24).map(|n| (n, 0, n as u8))).collect();
+        let fast = fast_by_class(&hybrid);
+        let one_hybrid = one_core(&hybrid).unwrap();
+        assert_eq!(helper_sets(&fast, Some(&one_hybrid)), (0..14).collect::<Vec<_>>());
     }
 }
